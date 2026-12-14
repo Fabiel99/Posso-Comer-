@@ -427,7 +427,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5M21 3l-6.8 18-3.7-7.5L3 9.8 21 3Z"/></svg>
           </button>
         </form>
-        <p class="fine-print">Brincadeira com fundo de verdade — não substitui um nutricionista. Ao mandar foto, ela vai pra IA identificar o prato: só comida, sem rosto nem documento.</p>
+        <p class="fine-print">Brincadeira com fundo de verdade — não substitui um nutricionista. Ao mandar foto, ela vai pra IA identificar o prato; prato escrito fora do catálogo, a IA estima. Só comida, sem rosto nem documento.</p>
       </div>
     </div>
 
@@ -646,6 +646,9 @@
         return v.filter(function (x) { return typeof x === "string" && x.trim(); });
       }
       function numeroSeguro(v, min, max) {
+        /* null/"" virariam 0 no Number() — número ausente é inválido,
+           não zero (senão estimativa sem kcal julgava com ~0 kcal) */
+        if (v === null || v === undefined || v === "" || typeof v === "boolean") return null;
         var n = Number(v);
         if (!isFinite(n)) return null;
         return Math.max(min, Math.min(max, n));
@@ -1040,7 +1043,8 @@
         var identified = opts.identified
           ? '<div class="identified">' + esc(opts.identified) + "</div>" : "";
         var ingredientesHtml = (opts.ingredientes && opts.ingredientes.length)
-          ? '<p class="ingredients"><strong>Ingredientes que vi:</strong> ' +
+          ? '<p class="ingredients"><strong>' +
+            esc(opts.ingredientesLabel || "Ingredientes que vi") + ":</strong> " +
             esc(opts.ingredientes.join(", ")) + "</p>"
           : "";
         var html =
@@ -1411,22 +1415,30 @@
           });
       }
 
-      /* ================= foto: IA de visão (Edge Function) =================
-         Primeiro caminho ao enviar foto: a Edge Function identificar-prato
-         (IA no servidor, chave secreta só lá) identifica prato e
-         ingredientes. Com a resposta, o juiz procura o prato/ingredientes
-         no catálogo (banco) pra julgar com nota, calorias e zoação
-         oficiais; se não achar, julga com a estimativa da IA, deixando
-         claro que é estimativa. Qualquer falha — função ainda não
-         implantada (404), rede, timeout, resposta inválida — retorna null
-         e o reconhecimento local acima assume, com um sinal discreto de
-         diagnóstico junto da resposta, pra não parecer que a IA errou. */
+      /* ================= IA (Edge Function identificar_prato) =================
+         Foto: primeiro caminho ao enviar foto — a Edge Function (IA no
+         servidor, chave secreta só lá) identifica prato e ingredientes.
+         Com a resposta, o juiz procura o prato/ingredientes no catálogo
+         (banco) pra julgar com nota, calorias e zoação oficiais; se não
+         achar, julga com a estimativa da IA, deixando claro que é
+         estimativa.
+         Texto: prato escrito que NÃO está no catálogo vai pra mesma
+         função, com { texto }, e o juiz julga com a estimativa da IA,
+         rotulada como estimativa, com os ingredientes típicos. Termo
+         que está no catálogo julga pelo banco, sem chamar a IA
+         (economia de cota).
+         Qualquer falha — função ainda sem o modo pedido (404/erro),
+         rede, timeout, resposta inválida — retorna null e o fluxo de
+         reserva assume (foto: reconhecimento local; texto: categorias),
+         com um sinal discreto de diagnóstico junto da resposta, pra não
+         parecer que a IA errou. */
       var IA_TIMEOUT_MS = 30000;
-      function addNotaFallbackIA(bubble) {
+      function addNotaFallbackIA(bubble, texto) {
         if (!bubble || bubble.querySelector(".diag-note")) return;
         var note = document.createElement("div");
         note.className = "diag-note";
-        note.textContent = "identificação por IA indisponível agora — usando reconhecimento local";
+        note.textContent = texto ||
+          "identificação por IA indisponível agora — usando reconhecimento local";
         var chipsLabel = bubble.querySelector(".quick-label");
         if (chipsLabel) bubble.insertBefore(note, chipsLabel);
         else bubble.appendChild(note);
@@ -1462,7 +1474,8 @@
         if (typeof dados.eh_comida !== "boolean") return null;
         var prato = textoSeguro(dados.prato).trim().slice(0, 120);
         if (dados.eh_comida && !prato) return null;
-        var confRaw = Number(dados.confianca);
+        var confRaw = (dados.confianca === null || dados.confianca === undefined ||
+          dados.confianca === "") ? NaN : Number(dados.confianca);
         var confianca = !isFinite(confRaw) ? null
           : (confRaw > 1 && confRaw <= 100) ? confRaw / 100
           : Math.max(0, Math.min(1, confRaw));
@@ -1478,33 +1491,48 @@
           tags: listaSegura(dados.tags)
         };
       }
-      function chamarIA(photoUrl) {
-        return comprimirFoto(photoUrl).then(function (base64) {
-          var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
-          var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, IA_TIMEOUT_MS) : null;
-          return fetch(SUPABASE_URL + "/functions/v1/identificar_prato", {
-            method: "POST",
-            headers: {
-              apikey: SUPABASE_PUBLISHABLE_KEY,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ imagem_base64: base64, mime_type: "image/jpeg" }),
-            signal: ctrl ? ctrl.signal : undefined
-          }).then(function (resp) {
-            if (!resp.ok) throw new Error("ia http " + resp.status);
-            return resp.json();
-          }).then(function (dados) {
-            if (timer) clearTimeout(timer);
-            return validarRespostaIA(dados);
-          }, function (err) {
-            if (timer) clearTimeout(timer);
-            throw err;
-          });
+      /* POST pra Edge Function, foto ou texto: mesma URL, mesmo header
+         apikey (sem Authorization), mesmo timeout. Nunca rejeita —
+         qualquer falha vira null e quem chamou usa o fluxo de reserva. */
+      function chamarFuncaoIA(payload) {
+        var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+        var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, IA_TIMEOUT_MS) : null;
+        return fetch(SUPABASE_URL + "/functions/v1/identificar_prato", {
+          method: "POST",
+          headers: {
+            apikey: SUPABASE_PUBLISHABLE_KEY,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(payload),
+          signal: ctrl ? ctrl.signal : undefined
+        }).then(function (resp) {
+          if (!resp.ok) throw new Error("ia http " + resp.status);
+          return resp.json();
+        }).then(function (dados) {
+          if (timer) clearTimeout(timer);
+          return validarRespostaIA(dados);
+        }, function (err) {
+          if (timer) clearTimeout(timer);
+          throw err;
         }).catch(function () {
-          /* 404, rede, timeout, foto ilegível: cai pro local, com a
+          /* erro HTTP (inclusive função antiga sem modo texto), rede,
+             timeout ou resposta inválida: reserva assume, com a
              notinha discreta de diagnóstico na resposta do juiz */
           return null;
         });
+      }
+      function chamarIA(photoUrl) {
+        return comprimirFoto(photoUrl).then(function (base64) {
+          return chamarFuncaoIA({ imagem_base64: base64, mime_type: "image/jpeg" });
+        }).catch(function () {
+          /* foto ilegível: cai pro reconhecimento local */
+          return null;
+        });
+      }
+      function chamarIATexto(texto) {
+        var termo = textoSeguro(texto).trim().slice(0, 200);
+        if (!termo) return Promise.resolve(null);
+        return chamarFuncaoIA({ texto: termo });
       }
       /* tags da IA (vocabulário livre) -> tags do juiz; o que faltar, infere
          dos ingredientes, pra restrição do usuário continuar valendo */
@@ -1568,9 +1596,11 @@
         }
         return null;
       }
-      function montarEstimativaIA(ia, tags) {
+      function montarEstimativaIA(ia, tags, origem) {
         if (ia.kcal === null || ia.saude === null) return null;
-        /* proteína da IA vem 0-10; a escala interna do juiz é 0-3 */
+        /* proteína da IA vem 0-10; a escala interna do juiz é 0-3.
+           As tags (da IA + inferidas dos ingredientes) viram as tags do
+           prato estimado, então restrição alimentar continua valendo. */
         var proteina = ia.proteina === null ? 0 : ia.proteina / 10 * 3;
         var troca;
         if (tags.indexOf("fritura") !== -1) {
@@ -1582,12 +1612,16 @@
         } else if (tags.indexOf("ultra") !== -1) {
           troca = "Versão caseira com ingrediente de verdade corta o ultraprocessado e mantém o prazer.";
         } else if (ia.saude >= 7.5) {
-          troca = "Mantém assim: pelo que vi na foto, isso já é a escolha esperta. Capricha nos legumes e segue o jogo.";
+          troca = origem === "texto"
+            ? "Mantém assim: pelo nome, isso já parece a escolha esperta. Capricha nos legumes e segue o jogo."
+            : "Mantém assim: pelo que vi na foto, isso já é a escolha esperta. Capricha nos legumes e segue o jogo.";
         } else {
           troca = "Metade da porção + salada ou legumes no prato: você come o que gosta sem estourar o objetivo.";
         }
-        return [ia.prato, [], Math.round(ia.kcal), ia.saude, proteina, tags, troca,
-          "Prato fora do catálogo oficial, réu: julguei pelo que vi na foto, e a porção real pode mudar essa nota."];
+        var zoacao = origem === "texto"
+          ? "Prato fora do catálogo oficial, réu: julguei pela estimativa da IA a partir do nome que você escreveu, e a porção real pode mudar essa nota."
+          : "Prato fora do catálogo oficial, réu: julguei pelo que vi na foto, e a porção real pode mudar essa nota.";
+        return [ia.prato, [], Math.round(ia.kcal), ia.saude, proteina, tags, troca, zoacao];
       }
       function tituloPrato(s) {
         return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
@@ -1651,12 +1685,52 @@
         try { addAICorrectionChips(bubble); } catch (e) { /* veredito já saiu */ }
         return true;
       }
-      function avisarNaoEhComida(ia) {
+      /* texto fora do catálogo: julga sempre pela estimativa da IA
+         (rotulada como estimativa, ingredientes típicos à mostra) e
+         registra a consulta com encontrou=false, pro termo entrar no
+         aprendizado global. Retorna false se a IA não deu números —
+         aí o fluxo de categorias assume. */
+      function julgarTextoComIA(ia, textoOriginal) {
+        var tags = normalizarTagsIA(ia.tags, ia.prato, ia.ingredientes);
+        var estimativa = montarEstimativaIA(ia, tags, "texto");
+        if (!estimativa) return false;
+        var baixa = (ia.confianca !== null && ia.confianca < 0.5)
+          ? " Certeza baixa — se não era isso, escreve o nome de outro jeito."
+          : "";
+        judge(estimativa, {
+          qty: parseQty(textoOriginal),
+          displayName: tituloPrato(ia.prato),
+          identified: "Fora do catálogo oficial: a IA estimou pelo nome que você " +
+            "escreveu · nota e calorias são estimativa da IA, e a porção real " +
+            "pode variar." + baixa,
+          ingredientes: ia.ingredientes,
+          ingredientesLabel: "Ingredientes típicos",
+          estimativa: true,
+          registro: { termo: textoOriginal, encontrou: false }
+        });
+        return true;
+      }
+      /* eh_comida=false, foto ou texto: aviso no tom do juiz, sem
+         veredito e sem mexer no placar. A consulta fica registrada
+         (sem veredito, encontrou=false) como nos outros caminhos. */
+      function avisarNaoEhComida(ia, origem, termoRegistro) {
         var viu = ia.prato
-          ? " Pelo que vi, é “" + ia.prato.toLowerCase() + "” — e isso não entra no cardápio."
+          ? (origem === "texto" ? " Pelo que você escreveu, é “" : " Pelo que vi, é “") +
+            ia.prato.toLowerCase() + "” — e isso não entra no cardápio."
           : "";
         var msg;
-        if (state.abuse === "leve") {
+        if (origem === "texto") {
+          if (state.abuse === "leve") {
+            msg = "<p>Li o que você escreveu com carinho e… isso não é comida." + esc(viu) +
+              " Escreve o nome de uma comida de verdade — ou manda a foto do prato — que eu julgo na hora.</p>";
+          } else if (state.abuse === "piedade") {
+            msg = "<p>Réu, isso aí não é comida nem com boa vontade." + esc(viu) +
+              " O tribunal julga prato, não palavra aleatória. Escreve o nome da comida de verdade ou manda a foto dela.</p>";
+          } else {
+            msg = "<p>Isso aí não é comida, réu." + esc(viu) +
+              " Eu carimbo veredito em prato, não em qualquer nome que aparece no chat. Escreve uma comida de verdade — ou manda a foto — que eu julgo.</p>";
+          }
+        } else if (state.abuse === "leve") {
           msg = "<p>Olhei a foto com carinho e… isso não é comida." + esc(viu) +
             " Manda uma foto do prato que eu julgo na hora — só comida, sem rosto nem documento, tá?</p>";
         } else if (state.abuse === "piedade") {
@@ -1667,7 +1741,8 @@
             " Eu carimbo veredito em prato, não em qualquer coisa que aparece na câmera. Manda a foto da comida — só ela, sem rosto nem documento.</p>";
         }
         addJudgeMsg(msg);
-        if (ia.prato) registrarConsulta(ia.prato, null, false);
+        var termo = termoRegistro || ia.prato;
+        if (termo) registrarConsulta(termo, null, false);
       }
 
       /* ---- correção em um toque: candidatos, Brasil e refinamento ---- */
@@ -1894,15 +1969,45 @@
           });
           return;
         }
-        {
-          registrarConsulta(text, null, false);
-          respond(function () {
+        /* não achou no catálogo: a IA estima pelo texto. (Termo do
+           catálogo, acima, julga pelo banco sem chamar a IA.) */
+        handleTextDesconhecido(text);
+      }
+      function handleTextDesconhecido(text) {
+        state.busy = true;
+        showTyping("Esse não consta nos autos… consultando a IA…");
+        var started = Date.now();
+        var avisoLento = setTimeout(function () {
+          updateTyping("A IA tá pensando nesse prato com calma…");
+        }, 7000);
+        chamarIATexto(text).then(function (ia) {
+          clearTimeout(avisoLento);
+          var espera = Math.max(0, 900 - (Date.now() - started));
+          setTimeout(function () {
+            hideTyping();
+            state.busy = false;
+            if (ia && !ia.ehComida) {
+              avisarNaoEhComida(ia, "texto", text);
+              return;
+            }
+            if (ia && ia.ehComida) {
+              var julgou = false;
+              try { julgou = julgarTextoComIA(ia, text); } catch (e) { julgou = false; }
+              if (julgou) return;
+            }
+            /* IA indisponível ou resposta sem números (rede bloqueada,
+               timeout, função antiga sem modo texto): fluxo de
+               categorias de sempre, sem mensagem de erro feia — só a
+               notinha discreta, igual à da foto */
+            registrarConsulta(text, null, false);
             var intro = state.abuse === "leve"
               ? "<p>Hmm, esse eu não reconheci pelo nome. Me ajuda: o que é, mais ou menos?</p>"
               : "<p>Isso aí não consta nos autos, réu. Ou é comida exótica, ou você inventou um nome pra me confundir. Me conta: é o quê, mais ou menos?</p>";
-            askCategory(intro);
-          });
-        }
+            var bubble = askCategory(intro);
+            addNotaFallbackIA(bubble,
+              "estimativa por IA indisponível agora — me conta a categoria que eu julgo mesmo assim");
+          }, espera);
+        });
       }
       function handlePhoto(photoUrl, caption) {
         var foodFromCaption = caption ? findFood(caption) : null;
@@ -2115,7 +2220,7 @@
       setTimeout(function () {
         addJudgeMsg(
           "<p><strong>Ordem no tribunal!</strong> Eu sou o Juiz Veredito e decido se você pode comer — de acordo com o seu objetivo corporal, e sem papas na língua.</p>" +
-          "<p>Funciona assim: <strong>manda uma foto da comida</strong> ou escreve o nome dela, tipo “posso comer pizza?”. Eu identifico o prato na foto, carimbo <strong>PODE!</strong>, <strong>NÃO PODE!</strong> ou <strong>COM MODERAÇÃO</strong>, e explico o porquê zoando sem dó. Se eu errar o prato, toca no certo que eu rejulgo na hora.</p>"
+          "<p>Funciona assim: <strong>manda uma foto da comida</strong> ou escreve o nome dela, tipo “posso comer pizza?”. Eu identifico o prato na foto, carimbo <strong>PODE!</strong>, <strong>NÃO PODE!</strong> ou <strong>COM MODERAÇÃO</strong>, e explico o porquê zoando sem dó. Prato escrito fora do meu catálogo, a IA estima e eu julgo do mesmo jeito. Se eu errar o prato, toca no certo que eu rejulgo na hora.</p>"
         );
         setTimeout(function () {
           var bubble = addJudgeMsg(

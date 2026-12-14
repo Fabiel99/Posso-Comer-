@@ -1,6 +1,7 @@
-// Pode Comer? — Edge Function "identificar-prato"
-// Recebe uma foto (base64), pergunta ao Gemini o que é o prato e devolve JSON.
-// A foto NÃO é gravada em lugar nenhum: só passa pela memória da função.
+// Pode Comer? — Edge Function "identificar_prato"
+// Recebe uma foto (base64) OU um texto com o nome de um prato, pergunta ao
+// Gemini o que é e devolve JSON no mesmo formato nos dois modos.
+// Nada é gravado em lugar nenhum: foto e texto só passam pela memória.
 //
 // Requer o secret GEMINI_API_KEY em Edge Functions > Secrets.
 // No deploy pelo dashboard, DESLIGUE "Verify JWT": o app chama com a chave
@@ -19,6 +20,7 @@ const CORS_HEADERS: Record<string, string> = {
 
 // ~4 MB de base64 (foto de ~3 MB). O app reduz a foto antes de enviar.
 const MAX_BASE64_CHARS = 4 * 1024 * 1024;
+const MAX_TEXTO_CHARS = 120;
 const MIMES_ACEITOS = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const TIMEOUT_MS = 25_000;
 
@@ -26,7 +28,9 @@ const TIMEOUT_MS = 25_000;
 // ou indisponível na conta), tenta o próximo.
 const MODELOS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
-const PROMPT = `Você é o identificador de pratos do app brasileiro "Pode Comer?".
+const FORMATO_JSON = `{"eh_comida": true, "prato": "nome do prato", "ingredientes": ["ingrediente1"], "confianca": 0.9, "kcal_estimado": 500, "saude_estimada": 7, "proteina_estimada": 6, "tags": ["tag1"]}`;
+
+const PROMPT_FOTO = `Você é o identificador de pratos do app brasileiro "Pode Comer?".
 Olhe a foto e identifique a comida.
 
 Responda SOMENTE com um objeto JSON válido, sem markdown e sem texto fora dele, neste formato exato:
@@ -41,6 +45,26 @@ Regras:
 - "proteina_estimada": nota de 0 a 10 da quantidade de proteína (10 = muita proteína).
 - "tags": até 6 etiquetas curtas em português, sem acento (ex.: "frango", "salada", "fritura", "doce", "chocolate", "massa", "peixe", "vegetariano").
 - Se a foto NÃO mostrar comida nem bebida, responda {"eh_comida": false, "prato": "", "ingredientes": [], "confianca": 0, "kcal_estimado": 0, "saude_estimada": 0, "proteina_estimada": 0, "tags": []}.`;
+
+function promptTexto(termo: string): string {
+  return `Você é o identificador de pratos do app brasileiro "Pode Comer?".
+A pessoa escreveu o nome de uma comida e o app não encontrou esse prato no catálogo. Interprete o termo como comida brasileira.
+
+Termo escrito pela pessoa: "${termo}"
+
+Responda SOMENTE com um objeto JSON válido, sem markdown e sem texto fora dele, neste formato exato:
+${FORMATO_JSON}
+
+Regras:
+- "prato": nome brasileiro comum e curto do prato (ex.: "gelatina", "bolo de cenoura com chocolate"). Corrija grafia óbvia e interprete gíria ou nome regional pelo prato mais provável.
+- "ingredientes": ingredientes típicos desse prato no Brasil, em português, no máximo 10 itens. Só os característicos, sem inventar variação exótica.
+- "confianca": número de 0 a 1, sua certeza de que entendeu o termo.
+- "kcal_estimado": estimativa honesta de calorias de uma porção comum desse prato.
+- "saude_estimada": nota de 0 a 10 do quão saudável é o prato (10 = muito saudável).
+- "proteina_estimada": nota de 0 a 10 da quantidade de proteína (10 = muita proteína).
+- "tags": até 6 etiquetas curtas em português, sem acento (ex.: "doce", "fritura", "massa", "frango", "salada", "vegetariano").
+- Se o termo NÃO for comida nem bebida, responda {"eh_comida": false, "prato": "", "ingredientes": [], "confianca": 0, "kcal_estimado": 0, "saude_estimada": 0, "proteina_estimada": 0, "tags": []}.`;
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -101,8 +125,7 @@ function normalizar(bruto: unknown): Identificacao | null {
 async function chamarGemini(
   modelo: string,
   apiKey: string,
-  imagemBase64: string,
-  mimeType: string,
+  parts: Array<Record<string, unknown>>,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -118,10 +141,7 @@ async function chamarGemini(
         body: JSON.stringify({
           contents: [
             {
-              parts: [
-                { text: PROMPT },
-                { inline_data: { mime_type: mimeType, data: imagemBase64 } },
-              ],
+              parts,
             },
           ],
           generationConfig: {
@@ -156,7 +176,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     console.error('GEMINI_API_KEY não configurada nos secrets.');
     return erroAmigavel(
       500,
-      'A identificação por foto ainda não está configurada.',
+      'A identificação por IA ainda não está configurada.',
     );
   }
 
@@ -171,18 +191,30 @@ Deno.serve(async (req: Request): Promise<Response> => {
     typeof corpo.imagem_base64 === 'string' ? corpo.imagem_base64 : '';
   const mimeType =
     typeof corpo.mime_type === 'string' ? corpo.mime_type.toLowerCase() : '';
+  const texto = typeof corpo.texto === 'string' ? corpo.texto.trim() : '';
 
-  if (!imagemBase64) {
-    return erroAmigavel(400, 'Faltou a foto.');
-  }
-  if (imagemBase64.length > MAX_BASE64_CHARS) {
-    return erroAmigavel(413, 'Foto muito grande. Tenta uma foto menor.');
-  }
-  if (!MIMES_ACEITOS.has(mimeType)) {
-    return erroAmigavel(
-      415,
-      'Formato de foto não aceito. Use JPEG, PNG ou WebP.',
-    );
+  let parts: Array<Record<string, unknown>>;
+  if (imagemBase64) {
+    if (imagemBase64.length > MAX_BASE64_CHARS) {
+      return erroAmigavel(413, 'Foto muito grande. Tenta uma foto menor.');
+    }
+    if (!MIMES_ACEITOS.has(mimeType)) {
+      return erroAmigavel(
+        415,
+        'Formato de foto não aceito. Use JPEG, PNG ou WebP.',
+      );
+    }
+    parts = [
+      { text: PROMPT_FOTO },
+      { inline_data: { mime_type: mimeType, data: imagemBase64 } },
+    ];
+  } else if (texto) {
+    if (texto.length > MAX_TEXTO_CHARS) {
+      return erroAmigavel(400, 'Texto muito longo. Escreve só o nome do prato.');
+    }
+    parts = [{ text: promptTexto(texto) }];
+  } else {
+    return erroAmigavel(400, 'Faltou a foto ou o nome do prato.');
   }
 
   let ultimaFalha: Response | null = null;
@@ -190,7 +222,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   for (const modelo of MODELOS) {
     let resposta: Response;
     try {
-      resposta = await chamarGemini(modelo, geminiKey, imagemBase64, mimeType);
+      resposta = await chamarGemini(modelo, geminiKey, parts);
     } catch (e) {
       const abortado = e instanceof DOMException && e.name === 'AbortError';
       console.error(`Falha de rede/timeout no modelo ${modelo}:`, e);
@@ -212,7 +244,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (resposta.status === 429) {
       return erroAmigavel(
         429,
-        'Muita gente identificando foto agora. Espera um minutinho e tenta de novo.',
+        'Muita gente usando a IA agora. Espera um minutinho e tenta de novo.',
       );
     }
 
@@ -220,7 +252,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       console.error(`Gemini retornou ${resposta.status} no modelo ${modelo}.`);
       return erroAmigavel(
         502,
-        'A IA não conseguiu identificar essa foto agora. Tenta de novo.',
+        'A IA não conseguiu identificar agora. Tenta de novo.',
       );
     }
 
@@ -248,7 +280,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (!texto) {
       return erroAmigavel(
         502,
-        'A IA não conseguiu identificar essa foto. Tenta outra foto, mais de perto.',
+        'A IA não conseguiu identificar. Tenta de novo, com foto mais de perto ou nome mais simples.',
       );
     }
 
@@ -264,7 +296,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (!identificacao) {
       return erroAmigavel(
         502,
-        'A IA não conseguiu identificar essa foto. Tenta outra foto, mais de perto.',
+        'A IA não conseguiu identificar. Tenta de novo, com foto mais de perto ou nome mais simples.',
       );
     }
 
@@ -274,6 +306,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
   console.error('Todos os modelos retornaram 404.', ultimaFalha?.status);
   return erroAmigavel(
     502,
-    'A identificação por foto está indisponível no momento.',
+    'A identificação por IA está indisponível no momento.',
   );
 });
