@@ -195,6 +195,9 @@
       }
       .fact.warn { background: var(--red-soft); border-color: var(--red); color: var(--red); }
       .fact.good { background: var(--green-soft); border-color: var(--green); color: var(--green); }
+      .fact.est { background: var(--amber-soft); border-color: var(--amber); color: var(--amber); }
+      .verdict .ingredients { font-size: .86rem; color: var(--ink-soft); margin: 0 0 10px; line-height: 1.5; }
+      .verdict .ingredients strong { color: var(--ink); }
       .roast { font-size: .98rem; }
       .swap {
         margin-top: 10px; padding: 10px 12px; border-radius: 12px;
@@ -211,6 +214,11 @@
       }
       .quick button:active { background: var(--green-soft); }
       .quick-label { font-size: .82rem; font-weight: 700; color: var(--ink-soft); margin-top: 12px; }
+      .diag-note {
+        margin-top: 10px; padding-top: 8px;
+        border-top: 1px solid var(--line);
+        font-size: .74rem; line-height: 1.4; color: var(--ink-soft);
+      }
       /* typing */
       .typing { display: flex; align-items: center; gap: 8px; color: var(--ink-soft); font-weight: 600; font-size: .9rem; }
       .typing .dots { display: inline-flex; gap: 4px; }
@@ -406,7 +414,7 @@
         <div class="suggestions" id="suggestions" aria-label="Sugestões rápidas"></div>
         <div class="preview" id="preview">
           <img id="previewImg" alt="Foto da comida anexada" />
-          <span>Foto pronta pro julgamento. Na primeira foto o juiz baixa o cérebro de reconhecimento (uns 33 MB) — depois fica rápido. Se quiser, escreve o que é.</span>
+          <span>Foto pronta pro julgamento. Ela vai pra IA identificar o prato — manda só comida, sem rosto nem documento. Se quiser, escreve o que é.</span>
           <button id="removePhoto" type="button" aria-label="Remover foto">✕</button>
         </div>
         <form class="composer" id="composerForm">
@@ -419,7 +427,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5M21 3l-6.8 18-3.7-7.5L3 9.8 21 3Z"/></svg>
           </button>
         </form>
-        <p class="fine-print">Brincadeira com fundo de verdade — não substitui um nutricionista.</p>
+        <p class="fine-print">Brincadeira com fundo de verdade — não substitui um nutricionista. Ao mandar foto, ela vai pra IA identificar o prato: só comida, sem rosto nem documento.</p>
       </div>
     </div>
 
@@ -622,6 +630,89 @@
         ["Macarrão com queijo", ["macarrão com queijo", "mac and cheese", "macaroni and cheese"], 600, 3, 2, ["gluten", "lactose", "sodio"], "Molho de couve-flor batida com queijo light engana a família inteira.", "Massa nadando em molho de queijo. Conforto americano em estado puro."],
         ["Purê de batata", ["purê de batata", "mashed potato"], 220, 5.5, 1, ["lactose"], "Purê com leite desnatado e um fio de azeite em vez de manteiga.", "Batata amassada cremosa: acompanhamento inocente até entrar a manteiga."]
       ];
+
+      /* ================= Supabase (fase 1) =================
+         Ao abrir, busca os pratos ativos do banco e substitui o catálogo
+         embutido quando a resposta chega — sem travar a abertura. Se a rede
+         falhar, a resposta não for ok ou vier vazia/inválida, o catálogo
+         embutido acima continua valendo como fallback offline.
+         As consultas são registradas de forma silenciosa (fire-and-forget):
+         falha de registro nunca quebra o chat. */
+      var SUPABASE_URL = "https://zhoekbwkcfnibkqkbekl.supabase.co";
+      var SUPABASE_PUBLISHABLE_KEY = "sb_publishable_L11TD-AWgTCXnNU3lg_Sag_OrWfb7tO";
+      function textoSeguro(v) { return typeof v === "string" ? v : ""; }
+      function listaSegura(v) {
+        if (!Array.isArray(v)) return [];
+        return v.filter(function (x) { return typeof x === "string" && x.trim(); });
+      }
+      function numeroSeguro(v, min, max) {
+        var n = Number(v);
+        if (!isFinite(n)) return null;
+        return Math.max(min, Math.min(max, n));
+      }
+      /* linha de public.pratos -> formato do juiz:
+         [nome, palavras-chave, kcal, saúde, proteína, tags, troca, zoação] */
+      function mapearPratoSupabase(row) {
+        if (!row || typeof row !== "object") return null;
+        var nome = textoSeguro(row.nome).trim();
+        if (!nome) return null;
+        var kcal = numeroSeguro(row.kcal, 0, 100000);
+        var saude = numeroSeguro(row.saude, 0, 10);
+        var proteina = numeroSeguro(row.proteina, 0, 3);
+        if (kcal === null || saude === null || proteina === null) return null;
+        var chaves = listaSegura(row.palavras_chave);
+        if (!chaves.length) chaves = [nome];
+        return [nome, chaves, kcal, saude, proteina, listaSegura(row.tags),
+          textoSeguro(row.troca), textoSeguro(row.zoacao)];
+      }
+      function mapearCatalogoSupabase(rows) {
+        if (!Array.isArray(rows)) return null;
+        var catalogo = rows.map(mapearPratoSupabase).filter(Boolean);
+        return catalogo.length ? catalogo : null;
+      }
+      function carregarPratosSupabase() {
+        try {
+          var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+          var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 10000) : null;
+          fetch(SUPABASE_URL + "/rest/v1/pratos?ativo=eq.true&select=nome,palavras_chave,kcal,saude,proteina,tags,troca,zoacao", {
+            headers: { apikey: SUPABASE_PUBLISHABLE_KEY },
+            signal: ctrl ? ctrl.signal : undefined
+          }).then(function (resp) {
+            if (!resp.ok) throw new Error("pratos http " + resp.status);
+            return resp.json();
+          }).then(function (rows) {
+            var catalogo = mapearCatalogoSupabase(rows);
+            if (catalogo) FOODS = catalogo;
+          }).catch(function () {
+            /* offline ou banco fora do ar: fica o catálogo embutido */
+          }).then(function () {
+            if (timer) clearTimeout(timer);
+          });
+        } catch (e) { /* fallback embutido continua valendo */ }
+      }
+      /* Registra a consulta no aprendizado global. O termo_normalizado é
+         preenchido pelo trigger do banco — não vai daqui. */
+      function registrarConsulta(termo, veredito, encontrou) {
+        try {
+          var limpo = textoSeguro(termo).trim().slice(0, 200);
+          if (!limpo) return;
+          fetch(SUPABASE_URL + "/rest/v1/consultas", {
+            method: "POST",
+            headers: {
+              apikey: SUPABASE_PUBLISHABLE_KEY,
+              "Content-Type": "application/json",
+              Prefer: "return=minimal"
+            },
+            body: JSON.stringify({
+              termo: limpo,
+              objetivo: state.goal,
+              veredito: veredito || null,
+              encontrou: !!encontrou
+            }),
+            keepalive: true
+          }).catch(function () { /* registro silencioso: nunca quebra o chat */ });
+        } catch (e) { /* idem */ }
+      }
 
       /* categorias genéricas pra quando o juiz não reconhece — cada uma com
          zoações e trocas próprias, pra doce não soar igual a salgado */
@@ -912,10 +1003,13 @@
         var kcal = food[2] * qty;
         var score = goalScore(food, kcal);
         var conflict = null;
+        /* tagsExtras: o que a IA viu na foto (ex.: queijo numa salada) conta
+           pra restrição, mesmo quando nota/calorias vêm do catálogo oficial */
+        var todasTags = food[5].concat(opts.tagsExtras || []);
         Object.keys(state.restrictions).forEach(function (key) {
           if (!state.restrictions[key] || conflict) return;
           var r = RESTRICTIONS[key];
-          var hit = r.tags.some(function (t) { return food[5].indexOf(t) !== -1; });
+          var hit = r.tags.some(function (t) { return todasTags.indexOf(t) !== -1; });
           if (hit) conflict = r;
         });
         var verdict;
@@ -937,17 +1031,24 @@
           roast += " E ainda são " + String(qty).replace(".", ",") + " porções, réu. A ousadia é admirável, o resultado nem tanto.";
         }
         var stampText = verdict === "pode" ? "Pode!" : verdict === "mod" ? "Com moderação" : "Não pode!";
-        var facts = tagFacts(food, kcal).map(function (f) {
+        var factsList = tagFacts(food, kcal);
+        if (opts.estimativa) factsList.unshift({ t: "estimativa da IA", cls: "est" });
+        else if (opts.oficial) factsList.unshift({ t: "catálogo oficial", cls: "good" });
+        var facts = factsList.map(function (f) {
           return '<span class="fact ' + f.cls + '">' + esc(f.t) + "</span>";
         }).join("");
         var identified = opts.identified
           ? '<div class="identified">' + esc(opts.identified) + "</div>" : "";
+        var ingredientesHtml = (opts.ingredientes && opts.ingredientes.length)
+          ? '<p class="ingredients"><strong>Ingredientes que vi:</strong> ' +
+            esc(opts.ingredientes.join(", ")) + "</p>"
+          : "";
         var html =
           '<div class="verdict">' +
             '<p class="food-name">' + esc(name) + "</p>" + identified +
             '<div class="stamp-row"><span class="stamp ' + verdict + ' slam">' + stampText + "</span>" +
             '<span class="nota"><b>' + nota.toFixed(1).replace(".", ",") + '</b><span>nota / 10</span></span></div>' +
-            '<div class="facts">' + facts + "</div>" +
+            '<div class="facts">' + facts + "</div>" + ingredientesHtml +
             '<p class="roast">' + esc(roast) + "</p>" +
             (food[6] ? '<div class="swap"><strong>Troca esperta</strong>' + esc(food[6]) + "</div>" : "") +
           "</div>";
@@ -957,6 +1058,9 @@
         state.lastVerdicts.push(verdict);
         updateScore();
         maybeStreakComment();
+        if (opts.registro) {
+          registrarConsulta(opts.registro.termo, verdict, opts.registro.encontrou);
+        }
         return bubble;
       }
       function maybeStreakComment() {
@@ -1307,6 +1411,265 @@
           });
       }
 
+      /* ================= foto: IA de visão (Edge Function) =================
+         Primeiro caminho ao enviar foto: a Edge Function identificar-prato
+         (IA no servidor, chave secreta só lá) identifica prato e
+         ingredientes. Com a resposta, o juiz procura o prato/ingredientes
+         no catálogo (banco) pra julgar com nota, calorias e zoação
+         oficiais; se não achar, julga com a estimativa da IA, deixando
+         claro que é estimativa. Qualquer falha — função ainda não
+         implantada (404), rede, timeout, resposta inválida — retorna null
+         e o reconhecimento local acima assume, com um sinal discreto de
+         diagnóstico junto da resposta, pra não parecer que a IA errou. */
+      var IA_TIMEOUT_MS = 30000;
+      function addNotaFallbackIA(bubble) {
+        if (!bubble || bubble.querySelector(".diag-note")) return;
+        var note = document.createElement("div");
+        note.className = "diag-note";
+        note.textContent = "identificação por IA indisponível agora — usando reconhecimento local";
+        var chipsLabel = bubble.querySelector(".quick-label");
+        if (chipsLabel) bubble.insertBefore(note, chipsLabel);
+        else bubble.appendChild(note);
+        scrollChat();
+      }
+      function comprimirFoto(photoUrl) {
+        /* lado maior ~1024px, JPEG ~0.8: bem abaixo do teto de ~4 MB da
+           função, e converte qualquer formato que o navegador decodifique */
+        return loadImageEl(photoUrl).then(function (img) {
+          var w = img.naturalWidth || img.width;
+          var h = img.naturalHeight || img.height;
+          if (!w || !h) throw new Error("foto sem dimensoes");
+          var tentativas = [[1024, 0.8], [800, 0.65], [640, 0.55]];
+          var base64 = "";
+          for (var i = 0; i < tentativas.length; i++) {
+            var escala = Math.min(1, tentativas[i][0] / Math.max(w, h));
+            var canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(w * escala));
+            canvas.height = Math.max(1, Math.round(h * escala));
+            var ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            base64 = (canvas.toDataURL("image/jpeg", tentativas[i][1]).split(",")[1]) || "";
+            if (base64 && base64.length <= 4 * 1024 * 1024) break;
+          }
+          if (!base64) throw new Error("foto vazia");
+          return base64;
+        });
+      }
+      function validarRespostaIA(dados) {
+        if (!dados || typeof dados !== "object" || dados.erro) return null;
+        if (typeof dados.eh_comida !== "boolean") return null;
+        var prato = textoSeguro(dados.prato).trim().slice(0, 120);
+        if (dados.eh_comida && !prato) return null;
+        var confRaw = Number(dados.confianca);
+        var confianca = !isFinite(confRaw) ? null
+          : (confRaw > 1 && confRaw <= 100) ? confRaw / 100
+          : Math.max(0, Math.min(1, confRaw));
+        return {
+          ehComida: dados.eh_comida,
+          prato: prato,
+          ingredientes: listaSegura(dados.ingredientes)
+            .map(function (x) { return x.trim().slice(0, 60); }).slice(0, 12),
+          confianca: confianca,
+          kcal: numeroSeguro(dados.kcal_estimado, 0, 5000),
+          saude: numeroSeguro(dados.saude_estimada, 0, 10),
+          proteina: numeroSeguro(dados.proteina_estimada, 0, 10),
+          tags: listaSegura(dados.tags)
+        };
+      }
+      function chamarIA(photoUrl) {
+        return comprimirFoto(photoUrl).then(function (base64) {
+          var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+          var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, IA_TIMEOUT_MS) : null;
+          return fetch(SUPABASE_URL + "/functions/v1/identificar_prato", {
+            method: "POST",
+            headers: {
+              apikey: SUPABASE_PUBLISHABLE_KEY,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({ imagem_base64: base64, mime_type: "image/jpeg" }),
+            signal: ctrl ? ctrl.signal : undefined
+          }).then(function (resp) {
+            if (!resp.ok) throw new Error("ia http " + resp.status);
+            return resp.json();
+          }).then(function (dados) {
+            if (timer) clearTimeout(timer);
+            return validarRespostaIA(dados);
+          }, function (err) {
+            if (timer) clearTimeout(timer);
+            throw err;
+          });
+        }).catch(function () {
+          /* 404, rede, timeout, foto ilegível: cai pro local, com a
+             notinha discreta de diagnóstico na resposta do juiz */
+          return null;
+        });
+      }
+      /* tags da IA (vocabulário livre) -> tags do juiz; o que faltar, infere
+         dos ingredientes, pra restrição do usuário continuar valendo */
+      var TAG_IA_MAP = {
+        carne: "carne", "carne vermelha": "carne", frango: "carne", porco: "carne",
+        peixe: "peixe", "frutos do mar": "peixe",
+        ovo: "ovo", ovos: "ovo",
+        lactose: "lactose", laticinio: "lactose", laticinios: "lactose",
+        leite: "lactose", queijo: "lactose",
+        gluten: "gluten", trigo: "gluten",
+        acucar: "acucar", doce: "acucar", sobremesa: "acucar",
+        fritura: "fritura", frito: "fritura", frita: "fritura",
+        ultraprocessado: "ultra", processado: "ultra", embutido: "ultra",
+        sodio: "sodio",
+        alcool: "alcool", alcoolico: "alcool", alcoolica: "alcool"
+      };
+      function normalizarTagsIA(tags, prato, ingredientes) {
+        var out = [];
+        function add(t) { if (t && out.indexOf(t) === -1) out.push(t); }
+        (tags || []).forEach(function (tag) {
+          var n = norm(tag).replace(/[_-]+/g, " ").trim();
+          if (/^(sem|zero|baixo|baixa|low) /.test(n)) return; /* "sem_gluten" não é glúten */
+          add(TAG_IA_MAP[n]);
+          n.split(" ").forEach(function (parte) { add(TAG_IA_MAP[parte]); });
+        });
+        var texto = " " + norm(prato + " " + (ingredientes || []).join(" "))
+          .replace(/leite de (coco|amendoas|aveia|soja|castanha)/g, "bebida vegetal")
+          .replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ") + " ";
+        var inferencias = [
+          ["carne", /\b(frango|carne|bacon|presunto|linguica|salame|mortadela|peru|porco|picanha|alcatra|patinho|maminha|costela|bisteca|hamburguer|salsicha)\b/],
+          ["peixe", /\b(peixe|salmao|atum|tilapia|camarao|lula|polvo|mexilhao|ostra|vieira|sardinha|bacalhau|frutos do mar)\b/],
+          ["ovo", /\b(ovo|ovos|gema|maionese)\b/],
+          ["lactose", /\b(queijo|leite|manteiga|requeijao|iogurte|creme de leite|chantilly|sorvete|mussarela|parmesao|ricota|catupiry)\b/],
+          ["gluten", /\b(gluten|trigo|pao|massa|macarrao|espaguete|pizza|bolo|biscoito|bolacha|farinha de trigo|torta|pastel|coxinha)\b/],
+          ["acucar", /\b(acucar|chocolate|mel|leite condensado|doce de leite|caramelo|calda|brigadeiro)\b/],
+          ["fritura", /\b(frito|frita|fritos|fritas|fritura|empanado|empanada)\b/],
+          ["ultra", /\b(ultraprocessado|embutido|refrigerante|nuggets|salsicha|presunto|mortadela|salame)\b/],
+          ["sodio", /\b(sodio|shoyu|embutido|presunto|bacon|linguica|salsicha)\b/],
+          ["alcool", /\b(cerveja|vinho|caipirinha|cachaca|vodka|whisky|alcool)\b/]
+        ];
+        inferencias.forEach(function (par) { if (par[1].test(texto)) add(par[0]); });
+        /* "sem glúten", "sem lactose" etc. no nome/ingredientes manda mais */
+        var negacoes = [
+          ["gluten", /\bsem gluten\b/], ["lactose", /\bsem lactose\b/],
+          ["acucar", /\b(sem|zero) acucar\b/], ["ovo", /\bsem ovo\b/]
+        ];
+        negacoes.forEach(function (par) {
+          if (par[1].test(texto)) {
+            var i = out.indexOf(par[0]);
+            if (i !== -1) out.splice(i, 1);
+          }
+        });
+        return out;
+      }
+      function procurarNoCatalogoIA(ia) {
+        var peloPrato = findFood(ia.prato);
+        if (peloPrato) return { food: peloPrato, viaIngredientes: false };
+        if (ia.ingredientes.length) {
+          var pelosIngredientes = findFood(ia.ingredientes.join(" "));
+          if (pelosIngredientes) return { food: pelosIngredientes, viaIngredientes: true };
+        }
+        return null;
+      }
+      function montarEstimativaIA(ia, tags) {
+        if (ia.kcal === null || ia.saude === null) return null;
+        /* proteína da IA vem 0-10; a escala interna do juiz é 0-3 */
+        var proteina = ia.proteina === null ? 0 : ia.proteina / 10 * 3;
+        var troca;
+        if (tags.indexOf("fritura") !== -1) {
+          troca = "Versão grelhada, assada ou na airfryer: mesma ideia, sem nadar no óleo.";
+        } else if (tags.indexOf("acucar") !== -1 && ia.saude < 7.5) {
+          troca = "Fruta com iogurte grego ou chocolate 70% mata a vontade de doce sem o pico de açúcar.";
+        } else if (tags.indexOf("alcool") !== -1) {
+          troca = "Uma dose só, comendo junto — e água entre uma e outra.";
+        } else if (tags.indexOf("ultra") !== -1) {
+          troca = "Versão caseira com ingrediente de verdade corta o ultraprocessado e mantém o prazer.";
+        } else if (ia.saude >= 7.5) {
+          troca = "Mantém assim: pelo que vi na foto, isso já é a escolha esperta. Capricha nos legumes e segue o jogo.";
+        } else {
+          troca = "Metade da porção + salada ou legumes no prato: você come o que gosta sem estourar o objetivo.";
+        }
+        return [ia.prato, [], Math.round(ia.kcal), ia.saude, proteina, tags, troca,
+          "Prato fora do catálogo oficial, réu: julguei pelo que vi na foto, e a porção real pode mudar essa nota."];
+      }
+      function tituloPrato(s) {
+        return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+      }
+      function addAICorrectionChips(bubble) {
+        if (!bubble) return;
+        addChips(bubble, "Errei o prato? Toca aí que eu rejulgo:", [
+          {
+            label: "É comida brasileira…",
+            run: function () {
+              addUserMsg("É comida brasileira, juiz.");
+              respond(function () { askBrazilian(); });
+            }
+          },
+          {
+            label: "Não é nenhum desses",
+            run: function () {
+              addUserMsg("Não é nenhum desses, juiz.");
+              respond(function () {
+                askCategory("<p>Então me ajuda a te ajudar, réu: é o quê, mais ou menos?</p>");
+              });
+            }
+          }
+        ]);
+      }
+      /* retorna true se julgou; false = sem números pra estimar, cai pro local */
+      function julgarComIA(ia) {
+        var tags = normalizarTagsIA(ia.tags, ia.prato, ia.ingredientes);
+        var certeza = ia.confianca === null ? ""
+          : " (" + Math.round(ia.confianca * 100) + "% de certeza)";
+        var baixa = (ia.confianca !== null && ia.confianca < 0.5)
+          ? " Certeza baixa — se eu errei o prato, toca aqui embaixo ou escreve o nome."
+          : "";
+        var achado = procurarNoCatalogoIA(ia);
+        var bubble;
+        if (achado) {
+          bubble = judge(achado.food, {
+            displayName: tituloPrato(ia.prato),
+            identified: "Identificado pela IA na foto" + certeza +
+              " · julgado pelo catálogo oficial" +
+              (achado.viaIngredientes
+                ? " (cruzei os ingredientes com " + achado.food[0].toLowerCase() + ")"
+                : ": " + achado.food[0].toLowerCase()) + "." + baixa,
+            ingredientes: ia.ingredientes,
+            oficial: true,
+            tagsExtras: tags,
+            registro: { termo: ia.prato, encontrou: true }
+          });
+        } else {
+          var estimativa = montarEstimativaIA(ia, tags);
+          if (!estimativa) return false;
+          bubble = judge(estimativa, {
+            displayName: tituloPrato(ia.prato),
+            identified: "Identificado pela IA na foto" + certeza +
+              " · fora do catálogo oficial: nota e calorias são estimativa da IA, e a porção real pode variar." + baixa,
+            ingredientes: ia.ingredientes,
+            estimativa: true,
+            registro: { termo: ia.prato, encontrou: false }
+          });
+        }
+        try { addAICorrectionChips(bubble); } catch (e) { /* veredito já saiu */ }
+        return true;
+      }
+      function avisarNaoEhComida(ia) {
+        var viu = ia.prato
+          ? " Pelo que vi, é “" + ia.prato.toLowerCase() + "” — e isso não entra no cardápio."
+          : "";
+        var msg;
+        if (state.abuse === "leve") {
+          msg = "<p>Olhei a foto com carinho e… isso não é comida." + esc(viu) +
+            " Manda uma foto do prato que eu julgo na hora — só comida, sem rosto nem documento, tá?</p>";
+        } else if (state.abuse === "piedade") {
+          msg = "<p>Réu, isso aí não é comida nem com boa vontade." + esc(viu) +
+            " O tribunal julga prato, não objeto aleatório. Manda a foto da comida de verdade — e só da comida, sem rosto nem documento.</p>";
+        } else {
+          msg = "<p>Isso aí não é comida, réu." + esc(viu) +
+            " Eu carimbo veredito em prato, não em qualquer coisa que aparece na câmera. Manda a foto da comida — só ela, sem rosto nem documento.</p>";
+        }
+        addJudgeMsg(msg);
+        if (ia.prato) registrarConsulta(ia.prato, null, false);
+      }
+
       /* ---- correção em um toque: candidatos, Brasil e refinamento ---- */
       var BR_FOODS = ["Coxinha", "Brigadeiro", "Feijoada completa", "Açaí na tigela",
         "Pão de queijo", "Pastel de feira", "Tapioca", "Arroz com feijão",
@@ -1348,7 +1711,8 @@
       function judgeNamedFood(name, identified) {
         var food = foodByName(name);
         if (!food) return;
-        judge(food, { displayName: name, identified: identified });
+        judge(food, { displayName: name, identified: identified,
+          registro: { termo: name, encontrou: true } });
       }
       function namedFoodChip(name, identified) {
         return {
@@ -1374,7 +1738,8 @@
         }));
       }
       function judgeCandidate(cand, identified, candidates) {
-        var bubble = judge(cand.food, { displayName: cand.display, identified: identified });
+        var bubble = judge(cand.food, { displayName: cand.display, identified: identified,
+          registro: { termo: cand.display, encontrou: true } });
         addCorrectionChips(bubble, candidates || [cand], cand);
         return bubble;
       }
@@ -1445,6 +1810,7 @@
           }
         });
         addChips(bubble, "Toca no certo:", chips);
+        return bubble;
       }
 
       /* ================= conversa ================= */
@@ -1475,6 +1841,7 @@
             }
           };
         }));
+        return bubble;
       }
       function respond(fn, phrase) {
         state.busy = true;
@@ -1505,7 +1872,9 @@
         var food = findFood(text);
         if (food) {
           var qty = parseQty(text);
-          respond(function () { judge(food, { qty: qty }); });
+          respond(function () {
+            judge(food, { qty: qty, registro: { termo: text, encontrou: true } });
+          });
           return;
         }
         if (/comida brasileira|prato brasileiro/.test(t)) {
@@ -1519,12 +1888,14 @@
         else if (/\bbebida\b/.test(t)) genericKey = "bebida";
         if (genericKey) {
           respond(function () {
-            var b = judge(genericFood(genericKey));
+            var b = judge(genericFood(genericKey),
+              { registro: { termo: text, encontrou: false } });
             addRefinementChips(b, genericKey);
           });
           return;
         }
         {
+          registrarConsulta(text, null, false);
           respond(function () {
             var intro = state.abuse === "leve"
               ? "<p>Hmm, esse eu não reconheci pelo nome. Me ajuda: o que é, mais ou menos?</p>"
@@ -1536,14 +1907,51 @@
       function handlePhoto(photoUrl, caption) {
         var foodFromCaption = caption ? findFood(caption) : null;
         if (foodFromCaption) {
+          /* legenda que já identifica o prato dispensa mandar a foto pra IA */
           respond(function () {
-            judge(foodFromCaption, { qty: parseQty(caption), identified: "Você mesmo confessou o que é. Admiro a honestidade." });
+            judge(foodFromCaption, { qty: parseQty(caption),
+              identified: "Você mesmo confessou o que é. Admiro a honestidade.",
+              registro: { termo: caption, encontrou: true } });
           });
           return;
         }
         state.busy = true;
         showTyping("Examinando a foto da evidência…");
         var started = Date.now();
+        var avisoLento = setTimeout(function () {
+          updateTyping("A IA tá olhando a foto com calma…");
+        }, 7000);
+        chamarIA(photoUrl).then(function (ia) {
+          clearTimeout(avisoLento);
+          if (ia && !ia.ehComida) {
+            var esperaNao = Math.max(0, 900 - (Date.now() - started));
+            setTimeout(function () {
+              hideTyping();
+              state.busy = false;
+              avisarNaoEhComida(ia);
+            }, esperaNao);
+            return;
+          }
+          if (ia && ia.ehComida) {
+            var espera = Math.max(0, 1100 - (Date.now() - started));
+            setTimeout(function () {
+              hideTyping();
+              state.busy = false;
+              var julgou = false;
+              try { julgou = julgarComIA(ia); } catch (e) { julgou = false; }
+              if (!julgou) handlePhotoLocal(photoUrl, null, true);
+            }, espera);
+            return;
+          }
+          /* IA indisponível (rede bloqueada, fora do ar, timeout):
+             reconhecimento local, com notinha discreta de diagnóstico */
+          handlePhotoLocal(photoUrl, started, true);
+        });
+      }
+      function handlePhotoLocal(photoUrl, started, iaIndisponivel) {
+        state.busy = true;
+        if (!$("typingMsg")) showTyping("Examinando a foto da evidência…");
+        started = started || Date.now();
         classifyPhoto(photoUrl, function (pct) {
           updateTyping(pct >= 100
             ? "Cérebro instalado. Examinando a foto…"
@@ -1554,21 +1962,23 @@
             hideTyping();
             state.busy = false;
             var candidates = result && result.candidates ? result.candidates : [];
+            var bubble;
             if (candidates.length && candidates[0].prob >= 0.22) {
               var top = candidates[0];
               var pct = Math.round(top.prob * 100);
               var conf = top.prob >= 0.6
                 ? "Identifiquei na foto: " + top.display.toLowerCase() + " (" + pct + "% de certeza do juiz)."
                 : "A foto parece ser " + top.display.toLowerCase() + " (" + pct + "% de certeza) — se eu errei, toca no certo aqui embaixo que eu rejulgo.";
-              judgeCandidate(top, conf, candidates);
+              bubble = judgeCandidate(top, conf, candidates);
             } else if (candidates.length) {
-              askPick(candidates);
+              bubble = askPick(candidates);
             } else {
               var intro = state.abuse === "leve"
                 ? "<p>Não consegui identificar a foto com certeza. Me conta o que é, ou toca numa opção:</p>"
                 : "<p>Olhei a foto, apertei os olhos, ajustei o bigode… e não deu pra ter certeza do que é esse trem. Não vou chutar veredito, réu. Me conta o que é, ou toca aí:</p>";
-              askCategory(intro);
+              bubble = askCategory(intro);
             }
+            if (iaIndisponivel) addNotaFallbackIA(bubble);
           }, wait);
         });
       }
@@ -1585,7 +1995,8 @@
         $("previewImg").src = state.pendingPhoto;
         $("preview").classList.add("show");
         textInput.focus();
-        loadFoodSession().catch(function () { /* aquece o modelo em silêncio */ });
+        /* sem aquecer o modelo local: a IA tenta primeiro, e o cérebro
+           local (33 MB) só baixa se ela falhar e o fallback assumir */
       });
       $("removePhoto").addEventListener("click", function () {
         if (state.pendingPhoto) URL.revokeObjectURL(state.pendingPhoto);
@@ -1698,6 +2109,9 @@
       /* ================= abertura ================= */
       syncConfig();
       updateScore();
+      /* busca o catálogo do banco em segundo plano; o embutido já vale
+         desde o primeiro segundo e só é substituído quando a resposta chega */
+      carregarPratosSupabase();
       setTimeout(function () {
         addJudgeMsg(
           "<p><strong>Ordem no tribunal!</strong> Eu sou o Juiz Veredito e decido se você pode comer — de acordo com o seu objetivo corporal, e sem papas na língua.</p>" +
